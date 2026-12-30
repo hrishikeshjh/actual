@@ -1,40 +1,72 @@
-// @ts-strict-ignore
-import { setClock } from '@actual-app/crdt';
+import { makeClientId, makeClock, setClock, Timestamp } from '@actual-app/crdt';
 import fc from 'fast-check';
 
 import * as arbs from '#mocks/arbitrary-schema';
 import * as db from '#server/db';
 import { batchMessages, setSyncingMode } from '#server/sync';
 import { q } from '#shared/query';
+import type { Query } from '#shared/query';
 import { groupById } from '#shared/util';
 import { aqlQuery } from '..';
 
 import { isHappyPathQuery } from './executors';
 
+type TransactionRow = {
+  id: string;
+  parent_id?: string | null;
+  tombstone?: boolean | number;
+  is_parent?: boolean | number;
+  is_child?: boolean | number;
+  amount?: number | null;
+  payee?: string | null;
+  category?: string | null;
+  _unmatched?: boolean;
+  subtransactions?: TransactionRow[];
+  [key: string]: unknown;
+};
+
+type OrderField = string | Record<string, string>;
+
+type QuerySpec = {
+  expectedIds: Set<string>;
+  expectedMatchedIds?: Set<string>;
+  query: Query;
+};
+
 beforeEach(global.emptyDatabase());
 
-function repeat(arr, times) {
-  let result = [];
+function resetClock() {
+  setClock(makeClock(new Timestamp(0, 0, makeClientId())));
+}
+
+function repeat<T>(arr: T[], times: number): T[] {
+  let result: T[] = [];
   for (let i = 0; i < times; i++) {
     result = result.concat(arr);
   }
   return result;
 }
 
-function isAlive(trans, allById) {
+function isAlive(
+  trans: TransactionRow,
+  allById: Record<string, TransactionRow>,
+): boolean {
   if (trans.parent_id) {
     const parent = allById[trans.parent_id];
-    return !trans.tombstone && parent && !parent.tombstone;
+    return !trans.tombstone && Boolean(parent) && !parent.tombstone;
   }
   return !trans.tombstone;
 }
 
-function aliveTransactions(arr) {
+function aliveTransactions(arr: TransactionRow[]): TransactionRow[] {
   const all = groupById(arr);
   return arr.filter(t => isAlive(t, all));
 }
 
-async function insertTransactions(transactions, payeeIds?: string[]) {
+async function insertTransactions(
+  transactions: TransactionRow[],
+  payeeIds?: string[],
+) {
   return batchMessages(async () => {
     for (const trans of transactions) {
       void db.insertTransaction(trans);
@@ -51,11 +83,8 @@ async function insertTransactions(transactions, payeeIds?: string[]) {
   });
 }
 
-function expectTransactionOrder(
-  data,
-  fields?: Array<string | Record<string, string>>,
-) {
-  const expectedFields = fields || [
+function expectTransactionOrder(data: TransactionRow[], fields?: OrderField[]) {
+  const expectedFields: OrderField[] = fields || [
     { date: 'desc' },
     'starting_balance_flag',
     { sort_order: 'desc' },
@@ -63,10 +92,13 @@ function expectTransactionOrder(
   ];
 
   const sorted = [...data].sort((i1, i2) => {
-    for (let field of expectedFields) {
+    for (const spec of expectedFields) {
+      let field: string;
       let order = 'asc';
-      if (!(typeof field === 'string')) {
-        const entries = Object.entries(field)[0];
+      if (typeof spec === 'string') {
+        field = spec;
+      } else {
+        const entries = Object.entries(spec)[0];
         field = entries[0];
         order = entries[1];
       }
@@ -83,9 +115,9 @@ function expectTransactionOrder(
         return before;
       } else if (f1 != null && f2 == null) {
         return after;
-      } else if (f1 < f2) {
+      } else if (f1 != null && f2 != null && f1 < f2) {
         return before;
-      } else if (f1 > f2) {
+      } else if (f1 != null && f2 != null && f1 > f2) {
         return after;
       }
     }
@@ -95,9 +127,13 @@ function expectTransactionOrder(
   expect(data.map(t => t.id)).toEqual(sorted.map(t => t.id));
 }
 
-async function expectPagedData(query, numTransactions, allData) {
+async function expectPagedData(
+  query: Query,
+  numTransactions: number,
+  allData: TransactionRow[],
+) {
   const pageCount = Math.max(Math.floor(numTransactions / 3), 3);
-  let pagedData = [];
+  let pagedData: TransactionRow[] = [];
   let done = false;
 
   let i = 0;
@@ -107,9 +143,9 @@ async function expectPagedData(query, numTransactions, allData) {
     expect(i).toBeLessThanOrEqual(100);
 
     // Pull in all the data via pages
-    const { data } = await aqlQuery(
+    const { data } = (await aqlQuery(
       query.limit(pageCount).offset(pagedData.length).serialize(),
-    );
+    )) as { data: TransactionRow[] };
 
     expect(data.length).toBeLessThanOrEqual(pageCount);
 
@@ -136,16 +172,16 @@ describe('transaction executors', () => {
           minLength: 2,
           maxLength: 20,
         }),
-        async arr => {
+        async (arr: TransactionRow[]) => {
           await insertTransactions(arr);
 
-          const { data } = await aqlQuery(
+          const { data } = (await aqlQuery(
             q('transactions')
               .filter({ amount: { $lt: 0 } })
               .select('*')
               .options({ splits: 'inline' })
               .serialize(),
-          );
+          )) as { data: TransactionRow[] };
 
           expect(data.filter(t => t.is_parent).length).toBe(0);
           expect(data.filter(t => t.tombstone).length).toBe(0);
@@ -173,16 +209,16 @@ describe('transaction executors', () => {
           minLength: 2,
           maxLength: 8,
         }),
-        async arr => {
+        async (arr: TransactionRow[]) => {
           await insertTransactions(arr);
 
-          const { data } = await aqlQuery(
+          const { data } = (await aqlQuery(
             q('transactions')
               .filter({ amount: { $lt: 0 } })
               .select('*')
               .options({ splits: 'none' })
               .serialize(),
-          );
+          )) as { data: TransactionRow[] };
 
           expect(data.filter(t => t.is_child).length).toBe(0);
         },
@@ -198,7 +234,7 @@ describe('transaction executors', () => {
       fc
         .asyncProperty(
           arbs.makeTransactionArray({ splitFreq: 2, payeeIds, maxLength: 100 }),
-          async arr => {
+          async (arr: TransactionRow[]) => {
             await insertTransactions(arr, payeeIds);
 
             const aggQuery = q('transactions')
@@ -211,21 +247,21 @@ describe('transaction executors', () => {
 
             const { data } = await aqlQuery(aggQuery.serialize());
 
-            const sum = aliveTransactions(arr).reduce((sum, trans) => {
+            const sum = aliveTransactions(arr).reduce((total, trans) => {
               const amount = trans.amount || 0;
               const matched =
                 (amount < -5 || amount > -2) && trans.payee != null;
               if (!trans.tombstone && !trans.is_parent && matched) {
-                return sum + amount;
+                return total + amount;
               }
-              return sum;
+              return total;
             }, 0);
 
             expect(data).toBe(sum);
           },
         )
         .beforeEach(() => {
-          setClock(null);
+          resetClock();
           setSyncingMode('import');
           return db.execQuery(`
             DELETE FROM transactions;
@@ -236,10 +272,10 @@ describe('transaction executors', () => {
     );
   }, 20_000);
 
-  function runTest(makeQuery) {
+  function runTest(makeQuery: (arr: TransactionRow[]) => QuerySpec) {
     const payeeIds = ['payee1', 'payee2', 'payee3', 'payee4', 'payee5'];
 
-    async function check(arr) {
+    async function check(arr: TransactionRow[]) {
       const orderFields = ['payee.name', 'amount', 'id'];
 
       // Insert transactions and get a list of all the alive
@@ -253,21 +289,25 @@ describe('transaction executors', () => {
 
       // First to a query without order to make sure the default
       // order works
-      const { data: defaultOrderData } = await aqlQuery(query.serialize());
+      const { data: defaultOrderData } = (await aqlQuery(
+        query.serialize(),
+      )) as { data: TransactionRow[] };
       expectTransactionOrder(defaultOrderData);
       expect(new Set(defaultOrderData.map(t => t.id))).toEqual(expectedIds);
 
       // Now do the full test, and add a custom order to make
       // sure that doesn't effect anything
       const orderedQuery = query.orderBy(orderFields);
-      const { data } = await aqlQuery(orderedQuery.serialize());
+      const { data } = (await aqlQuery(orderedQuery.serialize())) as {
+        data: TransactionRow[];
+      };
       expect(new Set(data.map(t => t.id))).toEqual(expectedIds);
 
       // Validate paging and ordering
       await expectPagedData(orderedQuery, arr.length, data);
       expectTransactionOrder(data, orderFields);
 
-      const matchedIds = new Set();
+      const matchedIds = new Set<string>();
 
       // Check that all the subtransactions were returned
       for (const trans of data) {
@@ -286,14 +326,15 @@ describe('transaction executors', () => {
           // Parent transactions should never have a category
           expect(trans.category).toBe(null);
 
-          expect(trans.subtransactions.length).toBe(
+          const subtransactions = trans.subtransactions ?? [];
+          expect(subtransactions.length).toBe(
             allTransactions.filter(t => t.parent_id === trans.id).length,
           );
 
           // Subtransactions should be ordered as well
-          expectTransactionOrder(trans.subtransactions, orderFields);
+          expectTransactionOrder(subtransactions, orderFields);
 
-          trans.subtransactions.forEach(subtrans => {
+          subtransactions.forEach(subtrans => {
             expect(subtrans.tombstone).toBe(false);
 
             if (expectedMatchedIds) {
@@ -326,7 +367,7 @@ describe('transaction executors', () => {
           check,
         )
         .beforeEach(() => {
-          setClock(null);
+          resetClock();
           setSyncingMode('import');
           return db.execQuery(`
             DELETE FROM transactions;
@@ -366,7 +407,7 @@ describe('transaction executors', () => {
 
   it(`queries the correct transactions with a filter`, async () => {
     return runTest(arr => {
-      const expectedIds = new Set();
+      const expectedIds = new Set<string>();
 
       // let parents = toGroup(
       //   arr.filter(t => t.is_parent),
@@ -374,23 +415,26 @@ describe('transaction executors', () => {
       // );
 
       const parents = groupById(arr.filter(t => t.is_parent && !t.tombstone));
-      const matched = new Set();
+      const matched = new Set<string>();
 
       // Pick out some ids to query
-      let ids = arr.reduce((ids, trans, idx) => {
+      let ids = arr.reduce<string[]>((acc, trans, idx) => {
         if (idx % 2 === 0) {
           const amount = trans.amount == null ? 0 : trans.amount;
-          const matches = (amount < -2 || amount > -1) && trans.payee > '';
+          const matches =
+            (amount < -2 || amount > -1) &&
+            trans.payee != null &&
+            trans.payee > '';
 
           if (matches && isAlive(trans, parents)) {
             expectedIds.add(trans.parent_id || trans.id);
             matched.add(trans.id);
           }
 
-          ids.push(trans.id);
+          acc.push(trans.id);
         }
 
-        return ids;
+        return acc;
       }, []);
 
       // Because why not? It should deduplicate them
